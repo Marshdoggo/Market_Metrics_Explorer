@@ -1,7 +1,10 @@
 # src/fetch_data.py
 from __future__ import annotations
 import os, io, time, json, math, textwrap
+import hashlib
 from collections import deque
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import List, Iterable, Tuple, Optional, Dict
 
 
@@ -549,12 +552,146 @@ def _reserve_twelvedata_credits(required_credits: int) -> None:
         time.sleep(wait_s)
 
 
-def _is_twelvedata_minute_limit_message(message: object) -> bool:
-    text = str(message or "").lower()
-    return "current minute" in text and "api credits" in text
+def _retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 0
 
 
-def _download_twelvedata(symbols: List[str], start=None, end=None) -> pd.DataFrame:
+def _twelvedata_request(session, endpoint, params, cost, label, *, fx=False, charge_retry=None):
+    # Keep the key out of URLs, exceptions, status files and workflow summaries.
+    retries = max(0, TWELVEDATA_MINUTE_RETRY_LIMIT)
+    for attempt in range(retries + 1):
+        _reserve_twelvedata_credits(cost)
+        try:
+            resp = session.get(
+                f"https://api.twelvedata.com/{endpoint}", params=params, timeout=90,
+                headers={"Authorization": f"apikey {TWELVEDATA_API_KEY}"}, allow_redirects=False,
+            )
+        except requests.RequestException:
+            raise RuntimeError(f"Twelve Data connection failed during {label}.") from None
+
+        status = resp.status_code
+        if status != 200 and (fx or status != 429):
+            raise RuntimeError(f"Twelve Data HTTP {status} during {label}.")
+        try:
+            payload = resp.json()
+        except ValueError:
+            if status != 429:
+                raise RuntimeError(f"Invalid Twelve Data response during {label}.") from None
+            payload = {"message": resp.text}
+
+        if not isinstance(payload, dict):
+            if status != 429:
+                raise RuntimeError(f"Unexpected Twelve Data response during {label}.")
+            payload = {}
+        message = str(payload.get("message", "")).lower()
+        minute = "current minute" in message and "api credits" in message
+        limited = status == 429 or str(payload.get("code")) == "429"
+        # A batch may report throttling inside individual symbol responses.
+        if not fx:
+            for item in payload.values():
+                if isinstance(item, dict) and str(item.get("code")) == "429":
+                    limited = True
+                    message += " " + str(item.get("message", "")).lower()
+        if not limited and payload.get("status") != "error":
+            return payload
+
+        daily_markers = ("daily", "current day", "per day", "the day", "next day", "today", "midnight utc")
+        if not fx and any(s in message for s in daily_markers):
+            raise RuntimeError(f"Twelve Data daily quota exhausted during {label}. "
+                               "Wait for the 00:00 UTC reset before rerunning.")
+        if not minute and (fx or not limited):
+            raise RuntimeError(f"Twelve Data rejected {label}. Check API access and request settings.")
+
+        # Headers can contain minute balances. Never interpret them as a daily budget.
+        balances = []
+        for name in ("api-credits-used", "api-credits-left"):
+            value = resp.headers.get(name, "")
+            if value.isdecimal() and len(value) <= 9:
+                balances.append(f"{name}={value}")
+        _log(f"[fetch_data] Twelve Data rate limit during {label} (HTTP {status}) " + " ".join(balances))
+        if attempt == retries:
+            raise RuntimeError(f"Twelve Data rate limit persisted during {label} after {retries} retries. "
+                               "Check daily usage before rerunning.")
+        delay = 60 + TWELVEDATA_RATE_LIMIT_BUFFER_SECONDS
+        if fx:
+            delay = _seconds_until_twelvedata_capacity(1) or delay
+        else:
+            advised = _retry_after_seconds(resp.headers.get("Retry-After"))
+            if advised > 180:
+                raise RuntimeError(f"Twelve Data Retry-After exceeds 180s during {label}. "
+                                   "Check provider quota before rerunning.")
+            delay = max(advised, min(180, delay * 2**min(attempt, 2)))
+        if charge_retry is not None:
+            charge_retry(cost)
+        _log(f"[fetch_data] Retrying {label} in {delay:.1f}s ({attempt + 1}/{retries}).")
+        time.sleep(delay)
+
+
+def _check_equity_budget(session, needed: int) -> int:
+    # The provider sees other runners and users of the same account. This call costs one credit.
+    usage = _twelvedata_request(session, "api_usage", {}, 1, "equity quota check")
+    used = usage.get("daily_usage")
+    limit = usage.get("plan_daily_limit")
+    minute_limit = usage.get("plan_limit")
+    if type(minute_limit) is not int or minute_limit <= 0:
+        raise RuntimeError("Cannot verify Twelve Data minute limit. Stopping before equity downloads.")
+    if TWELVEDATA_PER_MINUTE > minute_limit:
+        raise RuntimeError("TWELVEDATA_PER_MINUTE exceeds the provider's minute limit. Lower it before retrying.")
+    category = str(usage.get("plan_category") or "").strip().lower()
+    paid_plans = {"grow", "pro", "ultra", "venture", "enterprise"}
+    if category in paid_plans and "daily_usage" not in usage and "plan_daily_limit" not in usage:
+        # Only recognized paid plans may omit both daily fields.
+        remaining = TWELVEDATA_DAILY_LIMIT - 1
+    elif (category in paid_plans or category == "basic") and (
+        type(used) is int and type(limit) is int and used >= 0 and limit > 0
+    ):
+        remaining = max(0, min(limit, TWELVEDATA_DAILY_LIMIT) - max(used, 1))
+    else:
+        raise RuntimeError("Cannot verify Twelve Data daily quota. Stopping before equity downloads.")
+    _log(f"[fetch_data] Twelve Data equity credits needed={needed}, remaining budget={remaining}.")
+    if needed > remaining:
+        raise RuntimeError(f"Insufficient Twelve Data daily quota: {remaining} credits available, "
+                           f"{needed} needed. Wait for the 00:00 UTC reset before rerunning.")
+    return remaining - needed
+
+
+def _equity_checkpoint_prefix() -> Path | None:
+    root = os.getenv("MKTME_EQUITY_CHECKPOINT_DIR")
+    if not root:
+        return None
+    # Never reuse intraday observations or carry a pre-open snapshot across the close.
+    now = pd.Timestamp.now(tz="America/New_York")
+    if now.weekday() < 5 and 9 <= now.hour < 17:
+        return None
+    path = Path(root)
+    path.mkdir(parents=True, exist_ok=True)
+    window = "weekend" if now.weekday() >= 5 else ("pre" if now.hour < 9 else "post")
+    return path / f"{now.date()}-{window}"
+
+
+def _read_equity_checkpoint(path: Path, symbols: list[str]) -> pd.DataFrame | None:
+    if not path.is_file():
+        return None
+    try:
+        frame = pd.read_parquet(path)
+    except (OSError, ValueError):
+        return None
+    if (list(frame.columns) == symbols and isinstance(frame.index, pd.DatetimeIndex)
+            and frame.index.is_unique and not frame.index.hasnans
+            and frame.notna().any().all() and all(pd.api.types.is_numeric_dtype(t) for t in frame.dtypes)):
+        return frame
+    return None
+
+
+def _download_twelvedata(symbols: List[str], start=None, end=None, *, fx=False) -> pd.DataFrame:
     if not TWELVEDATA_API_KEY:
         raise RuntimeError(
             "MKTME_EQUITY_SOURCE=twelvedata but TWELVEDATA_API_KEY is not set."
@@ -570,45 +707,55 @@ def _download_twelvedata(symbols: List[str], start=None, end=None) -> pd.DataFra
     session = requests.Session()
     chunks = _chunk(symbols, batch_size)
     failed_symbols: list[str] = []
-
+    prefix = None if fx else _equity_checkpoint_prefix()
+    pending = []
     for i, chunk in enumerate(chunks, 1):
         params = {
             "symbol": ",".join(_twelvedata_symbol(sym) for sym in chunk),
             "interval": "1day",
             "outputsize": int(TWELVEDATA_OUTPUTSIZE),
             "order": "asc",
-            "apikey": TWELVEDATA_API_KEY,
         }
         if start is not None:
             params["start_date"] = pd.Timestamp(start).strftime("%Y-%m-%d")
         if end is not None:
             params["end_date"] = pd.Timestamp(end).strftime("%Y-%m-%d")
 
-        for attempt in range(TWELVEDATA_MINUTE_RETRY_LIMIT + 1):
-            _reserve_twelvedata_credits(len(chunk))
-            resp = session.get("https://api.twelvedata.com/time_series", params=params, timeout=90)
-            resp.raise_for_status()
-            payload = resp.json()
+        checkpoint = None
+        if prefix:
+            fingerprint = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+            checkpoint = Path(f"{prefix}-{fingerprint}.parquet")
+            cached = _read_equity_checkpoint(checkpoint, chunk)
+            if cached is not None:
+                frames.append(cached)
+                _log(f"[fetch_data] Reused completed Twelve Data batch {i}/{len(chunks)}.")
+                continue
+        pending.append((i, chunk, params, checkpoint))
 
-            if not (isinstance(payload, dict) and payload.get("status") == "error"):
-                break
+    retry_budget = 0
+    if pending and not fx:
+        retry_budget = _check_equity_budget(session, sum(len(chunk) for _, chunk, _, _ in pending))
 
-            message = payload.get("message") or payload
-            if attempt >= TWELVEDATA_MINUTE_RETRY_LIMIT or not _is_twelvedata_minute_limit_message(message):
-                raise RuntimeError(f"Twelve Data error: {message}")
+    def charge_retry(cost):
+        # Conservatively count rejected requests, leaving enough for all outstanding batches.
+        nonlocal retry_budget
+        if cost > retry_budget:
+            raise RuntimeError("Insufficient Twelve Data daily quota for another retry. "
+                               "Check usage or wait for the 00:00 UTC reset.")
+        retry_budget -= cost
 
-            wait_s = _seconds_until_twelvedata_capacity(1) or (60.0 + TWELVEDATA_RATE_LIMIT_BUFFER_SECONDS)
-            _log(
-                f"[fetch_data] Twelve Data minute limit hit on batch {i}/{len(chunks)}; "
-                f"retrying in {wait_s:.1f}s"
-            )
-            time.sleep(wait_s)
+    for i, chunk, params, checkpoint in pending:
+        payload = _twelvedata_request(
+            session, "time_series", params, len(chunk), f"batch {i}/{len(chunks)}",
+            fx=fx, charge_retry=None if fx else charge_retry,
+        )
 
         batch_frames: list[pd.DataFrame] = []
         batch_missing: list[str] = []
         for sym in chunk:
             key = _twelvedata_symbol(sym)
-            item = payload.get(key)
+            # A one-symbol request can return the series directly.
+            item = payload if not fx and len(chunk) == 1 and "values" in payload else payload.get(key)
             if not isinstance(item, dict):
                 batch_missing.append(sym)
                 continue
@@ -642,6 +789,11 @@ def _download_twelvedata(symbols: List[str], start=None, end=None) -> pd.DataFra
             )
 
         frames.extend(batch_frames)
+        if checkpoint and not batch_missing:
+            # Only parsed price columns enter the cache, never HTTP metadata or raw responses.
+            tmp = checkpoint.with_suffix(".tmp")
+            _safe_concat_price_frames(batch_frames).to_parquet(tmp)
+            tmp.replace(checkpoint)
         _log(f"[fetch_data] Twelve Data batch {i}/{len(chunks)}: {len(batch_frames)} symbols")
 
     out = _safe_concat_price_frames(frames)
@@ -650,7 +802,7 @@ def _download_twelvedata(symbols: List[str], start=None, end=None) -> pd.DataFra
             f"[fetch_data] Twelve Data missing symbols overall ({len(set(failed_symbols))}): "
             f"{sorted(set(failed_symbols))[:30]}{' …' if len(set(failed_symbols)) > 30 else ''}"
         )
-    return out
+    return out.reindex(columns=[s for s in symbols if s in out]) if prefix else out
 
 
 def _probe_live_equity_sources() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -1019,7 +1171,7 @@ def download_prices_fx_window(
     start = (end - BDay(int(lookback_trading_days))).normalize()
 
     if resolved_source == "twelvedata":
-        return _download_twelvedata(pairs, start=start, end=end)
+        return _download_twelvedata(pairs, start=start, end=end, fx=True)
     if resolved_source == "alphavantage":
         return _download_alpha_vantage_fx(pairs, start=start, end=end)
 

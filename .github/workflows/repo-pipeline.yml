@@ -116,8 +116,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # Resume only failed runs with the same code, published snapshot and UTC day.
+      - name: Identify equity recovery window
+        id: recovery
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "prefix=td-v1-$(date -u +%F)-${{ github.sha }}-${{ hashFiles('mktme_data/manifest.json') }}-" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v5
+        id: restore
+        if: steps.recovery.outputs.prefix != ''
+        with:
+          path: .td-recovery/*.parquet
+          key: ${{ steps.recovery.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.recovery.outputs.prefix }}
+
       - name: Publish legacy artifacts from the main repo
         env:
+          MKTME_EQUITY_CHECKPOINT_DIR: ${{ steps.recovery.outputs.prefix != '' && '.td-recovery' || '' }}
           MKTME_PIPELINE_TRIGGER: ${{ github.event_name }}
           MKTME_DATA_REPO: ${{ github.workspace }}/mktme_data
           MKTME_GITHUB_USER: marshdoggo
@@ -186,6 +202,13 @@ jobs:
             git remote set-url origin "https://x-access-token:${PUBLISHER_PAT}@github.com/Marshdoggo/mktme-data.git"
             git push origin HEAD:main
           fi
+
+      - name: Retain completed equity batches after failure
+        if: failure() && steps.restore.outputs.cache-primary-key != '' && hashFiles('.td-recovery/*.parquet') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: .td-recovery/*.parquet
+          key: ${{ steps.restore.outputs.cache-primary-key }}
 
       - name: Commit pipeline status artifacts
         run: |
