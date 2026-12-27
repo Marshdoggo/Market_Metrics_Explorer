@@ -65,6 +65,45 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check mktme-data publishing authorization
+        env:
+          PUBLISHER_PAT: ${{ secrets.PUBLISHER_PAT }}
+        shell: python
+        run: |
+          import base64
+          import http.client
+          import os
+          import sys
+
+          token = os.environ.get("PUBLISHER_PAT", "")
+          if not token.strip():
+              sys.exit("::error::PUBLISHER_PAT is missing or empty.")
+          if any(c.isspace() for c in token):
+              sys.exit("::error::PUBLISHER_PAT contains whitespace. Check the stored secret.")
+
+          # Request Git's push advertisement only. No push POST or ref updates.
+          auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+          conn = http.client.HTTPSConnection("github.com", timeout=15)
+          try:
+              conn.request(
+                  "GET", "/Marshdoggo/mktme-data.git/info/refs?service=git-receive-pack",
+                  headers={"Authorization": f"Basic {auth}", "User-Agent": "Repo-Pipeline"},
+              )
+              response = conn.getresponse()
+              if response.status == 401:
+                  sys.exit("::error::GitHub rejected PUBLISHER_PAT (401). Check for an invalid or expired token.")
+              if response.status in (403, 404):
+                  sys.exit(f"::error::GitHub denied push access ({response.status}). Check that PUBLISHER_PAT "
+                           "includes Marshdoggo/mktme-data with Contents: Read and write.")
+              if (response.status != 200
+                      or response.getheader("Content-Type") != "application/x-git-receive-pack-advertisement"
+                      or response.readline(64) != b"001f# service=git-receive-pack\n"):
+                  sys.exit(f"::error::Cannot verify mktme-data push access (HTTP {response.status}).")
+          except (OSError, http.client.HTTPException):
+              sys.exit("::error::Cannot reach GitHub to verify mktme-data push access. Retry before ingestion.")
+          finally:
+              conn.close()
+
       - name: Checkout mktme-data
         uses: actions/checkout@v4
         with:
