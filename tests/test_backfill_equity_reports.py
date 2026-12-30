@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,7 +27,17 @@ class BackfillTests(unittest.TestCase):
             write_snapshot_file(prev_rows, snap)
             original = pd.read_parquet(snap)
             raw = snap.read_bytes()
-            with patch("requests.sessions.Session.request", side_effect=AssertionError("provider call")):
+            from pipeline import publish_legacy_artifacts as publisher
+            original_generator = publisher.generate_daily_report
+            def generator(*, metrics_df, universe, asof_date, lookback, primary_rank_metric, top_n,
+                          leaderboard_context, enable_llm_commentary):
+                self.assertFalse(enable_llm_commentary)
+                return original_generator(metrics_df=metrics_df, universe=universe, asof_date=asof_date,
+                    lookback=lookback, primary_rank_metric=primary_rank_metric, top_n=top_n,
+                    leaderboard_context=leaderboard_context)
+            with patch("requests.sessions.Session.request", side_effect=AssertionError("provider call")), \
+                 patch.dict(os.environ, {"MKTME_ENABLE_LLM_COMMENTARY": "true"}), \
+                 patch.object(publisher, "generate_daily_report", generator):
                 self.assertEqual(backfill(repo, "dow30", target, target), [target])
                 self.assertEqual(raw, snap.read_bytes())
                 self.assertEqual(backfill(repo, "dow30", target, target, apply=True), [target])
@@ -38,6 +49,11 @@ class BackfillTests(unittest.TestCase):
                 self.assertEqual(backfill(repo, "dow30", target, target, apply=True), [])
                 self.assertEqual(saved_report, report.read_bytes())
                 self.assertEqual(saved_snap, snap.read_bytes())
+                (repo / "reports/index.json").write_text("{broken")
+                with self.assertRaises(ValueError):
+                    backfill(repo, "dow30", target, target, apply=True)
+                self.assertEqual(saved_snap, snap.read_bytes())
+                self.assertEqual(saved_report, report.read_bytes())
 
 
 if __name__ == "__main__":
