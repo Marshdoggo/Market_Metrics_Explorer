@@ -45,6 +45,7 @@ from ai_context import (
     ask_ai_about_view,
 )
 from health_status import build_dashboard_health
+from report_archive import merge_report_entries, render_older_reports
 from status_store import list_recent_reports
 from forecast_lab.ui import render_forecast_lab
 from volatility_dashboard import render_volatility_dashboard
@@ -1593,26 +1594,23 @@ if (idx is None or not isinstance(idx, dict) or "universes" not in idx) and not 
 else:
     uni_map = idx.get("universes", {}) if isinstance(idx, dict) else {}
     entries = uni_map.get(universe, []) if isinstance(uni_map, dict) else []
-    entries = _sorted_report_entries(entries)
+    entries = merge_report_entries(entries, sqlite_report_entries)
 
     # Controls
     c1, c2, c3 = st.columns([2, 1, 1])
     with c1:
         if sqlite_report_entries:
-            st.caption("Source of truth: SQLite runtime metadata. Artifact files still resolve from mktme-data raw URLs.")
+            st.caption("Source: published archive and SQLite runtime metadata. Artifact files resolve from mktme-data raw URLs.")
         else:
             st.caption(f"Source: {REPORTS_INDEX_URL}")
     with c2:
-        show_n = st.selectbox("Show", [3, 5, 10, 14], index=1, help="How many recent reports to show")
+        st.caption(f"{len(entries)} available reports")
     with c3:
         debug_reports = st.checkbox(
             "Debug",
             value=False,
             help="Compare publisher facts.json to the UI metrics when dates match, and show a digest check to detect mismatched metric tables."
         )
-
-    if sqlite_report_entries:
-        entries = _sorted_report_entries(sqlite_report_entries)[: int(show_n)]
 
     if not entries:
         st.info(
@@ -1633,9 +1631,6 @@ else:
         if not base_url:
             # crude fallback: trim to repo root
             base_url = DEFAULT_REPORTS_BASE_URL
-
-        if not sqlite_report_entries:
-            entries = entries[: int(show_n)]
 
         # Most recent report preview at top
         latest = entries[0]
@@ -1818,22 +1813,11 @@ else:
         else:
             st.caption("Latest report entry is missing an 'md' field in reports/index.json.")
 
-        # Older reports
-        if len(entries) > 1:
-            st.markdown("#### Recent archive")
-            for ent in entries[1:]:
-                d = ent.get("date", "(unknown)")
-                rel_md = ent.get("md")
-                if not rel_md:
-                    continue
-                md_url = f"{base_url}/{rel_md}"
-                try:
-                    md = _load_report_markdown(md_url, cache_key=reports_cache_key)
-                    with st.expander(f"{d}", expanded=False):
-                        st.markdown(md)
-                except Exception:
-                    with st.expander(f"{d}", expanded=False):
-                        st.caption("Could not load this report.")
+        # Load only an explicitly selected older report, not every collapsed
+        # expander (Streamlit still executes collapsed content).
+        render_older_reports(st, entries[1:], base_url=base_url,
+                             cache_key=reports_cache_key, loader=_load_report_markdown,
+                             universe=universe)
 # ------------------------------------------------------------------------------
 
 # --- Chat with the view (OpenAI) ------------------------------------------------
