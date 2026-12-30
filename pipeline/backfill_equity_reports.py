@@ -1,6 +1,7 @@
 """Rebuild missing equity reports and snapshots from a disposable data checkout."""
 from __future__ import annotations
 import argparse
+import json
 from pathlib import Path
 import pandas as pd
 from pipeline.publish_legacy_artifacts import _build_metrics, _to_naive_dt_index, _write_report_artifacts
@@ -16,6 +17,14 @@ NOTE = ("Reconstructed after the fact from the currently published price history
 def backfill(data_repo: Path, universe: str, start: str, end: str, *, apply: bool = False) -> list[str]:
     if universe not in UNIVERSES or pd.Timestamp(start) > pd.Timestamp(end):
         raise ValueError("Invalid equity universe/date range")
+    index_path = data_repo / "reports" / "index.json"
+    if index_path.exists():
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(index, dict) or not isinstance(index.get("universes"), dict) or any(
+            not isinstance(entries, list) or any(not isinstance(entry, dict) or not isinstance(entry.get("date"), str) for entry in entries)
+            for entries in index["universes"].values()
+        ):
+            raise ValueError("Invalid report index; stop before reconstructing")
     prices = _to_naive_dt_index(pd.read_parquet(data_repo / universe / "prices.parquet"))
     if prices.index.has_duplicates:
         raise ValueError("Duplicate price dates; stop before reconstructing")
