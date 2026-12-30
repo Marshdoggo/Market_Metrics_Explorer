@@ -291,6 +291,7 @@ def _write_report_artifacts(
     metrics_df: pd.DataFrame,
     lookback: int,
     leaderboard_context: dict[str, Any] | None = None,
+    reconstruction_note: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     asof_date = pd.to_datetime(metrics_df.get("AsOfDate", pd.Timestamp.utcnow())).max()
     if isinstance(asof_date, pd.Timestamp):
@@ -315,6 +316,10 @@ def _write_report_artifacts(
     if "llm_model" in supported_report_kwargs:
         report_kwargs["llm_model"] = os.environ.get("MKTME_LLM_MODEL", "gpt-4.1-mini")
     daily = generate_daily_report(**report_kwargs)
+    if reconstruction_note:
+        daily.report["reconstruction_note"] = reconstruction_note
+        daily.facts["reconstruction_note"] = reconstruction_note
+        daily.markdown = f"> {reconstruction_note}\n\n" + daily.markdown
     daily.report["facts"] = daily.facts
     daily.report["run_utc"] = utc_now_iso()
     daily.report["markdown"] = daily.markdown
@@ -353,7 +358,6 @@ def _write_report_artifacts(
     }
     existing = [e for e in index["universes"][universe] if e.get("date") != asof_date]
     index["universes"][universe] = _sort_report_entries([entry] + existing)
-    index["universes"][universe] = index["universes"][universe][:14]
     index_path.write_text(json.dumps(index, indent=2), encoding="utf-8")
     return asof_date, {
         "markdown_path": f"reports/{universe}/{asof_date}.md",
