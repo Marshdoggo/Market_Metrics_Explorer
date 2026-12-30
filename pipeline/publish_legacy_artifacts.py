@@ -311,7 +311,7 @@ def _write_report_artifacts(
     supported_report_kwargs = set(inspect.signature(generate_daily_report).parameters)
     if "enable_llm_commentary" in supported_report_kwargs:
         report_kwargs["enable_llm_commentary"] = (
-            os.environ.get("MKTME_ENABLE_LLM_COMMENTARY", "").lower() in {"1", "true", "yes"}
+            not reconstruction_note and os.environ.get("MKTME_ENABLE_LLM_COMMENTARY", "").lower() in {"1", "true", "yes"}
         )
     if "llm_model" in supported_report_kwargs:
         report_kwargs["llm_model"] = os.environ.get("MKTME_LLM_MODEL", "gpt-4.1-mini")
