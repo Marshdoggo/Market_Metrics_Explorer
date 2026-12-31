@@ -48,13 +48,17 @@ def _with_cache_buster(url: str, cache_key: str | None) -> str:
     return f"{url}{sep}{urlencode({'v': cache_key})}"
 
 
-def load_parquet_http(url: str, cache_key: str | None = None) -> pd.DataFrame:
-    url = _with_cache_buster(url, cache_key)
-    r = _http_get(url, timeout=60)
-    df = pd.read_parquet(BytesIO(r.content), engine="pyarrow")
+def download_parquet(url: str) -> bytes:
+    return _http_get(url, timeout=60).content
+
+
+def load_parquet_http(url: str, cache_key: str | None = None, *, download=download_parquet) -> pd.DataFrame:
+    content = download(_with_cache_buster(url, cache_key))
+    df = pd.read_parquet(BytesIO(content), engine="pyarrow")
     return _ensure_dt_index(df)
 
-def get_prices_for_universe(universe: str) -> pd.DataFrame:
+
+def get_prices_for_universe(universe: str, *, download=download_parquet) -> pd.DataFrame:
     m = _load_manifest()
     manifest_key = _manifest_universe_key(universe, m)
     try:
@@ -62,7 +66,10 @@ def get_prices_for_universe(universe: str) -> pd.DataFrame:
     except Exception:
         raise RuntimeError(f"Universe '{universe}' not present in manifest {MANIFEST_URL}")
     cache_key = str(m.get("generated_at") or "")
-    return load_parquet_http(url, cache_key=cache_key)
+    prices = load_parquet_http(url, cache_key=cache_key, download=download)
+    prices.attrs["price_url"] = url
+    prices.attrs["manifest_version"] = cache_key
+    return prices
 
 
 def get_market_data(name: str) -> pd.DataFrame:

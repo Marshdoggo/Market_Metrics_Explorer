@@ -7,7 +7,7 @@ from technical_indicators import compute_signal_scores, compute_technical_metric
 
 def _wide_close_to_history(prices_wide: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return {
-        str(ticker): pd.DataFrame({"Close": prices_wide[ticker]})
+        str(ticker): prices_wide[ticker].to_frame(name="Close")
         for ticker in prices_wide.columns
     }
 
@@ -16,7 +16,7 @@ def compute_all_metrics(prices_wide: pd.DataFrame, lookback: int) -> pd.DataFram
     if lookback and lookback < len(prices_wide):
         data = prices_wide.tail(lookback)
     else:
-        data = prices_wide.copy()
+        data = prices_wide
     out = {}
     for ticker in data.columns:
         series = data[ticker].dropna()
