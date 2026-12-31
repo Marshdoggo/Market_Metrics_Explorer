@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import time
 
 import pandas as pd
 import streamlit as st
 
-from .features import available_history_metrics, metric_history, snapshot_version
+from dashboard_diagnostics import checkpoint
+from dashboard_history import Source, forecast_catalog, read_metrics, source_for
+from leaderboards import canonical_metric
+from .features import KEY_METRICS, available_history_metrics
 from .models import MODEL_OPTIONS, run_forecast, sklearn_available
 
 
@@ -13,8 +16,7 @@ def render_forecast_lab(
     *,
     default_universe: str,
     lookback: int,
-    max_day,
-    load_history: Callable[[str, int, str], pd.DataFrame],
+    version: str,
 ) -> None:
     st.markdown("#### Forecast Lab")
     st.caption(
@@ -27,14 +29,16 @@ def render_forecast_lab(
         universe = st.selectbox("Universe", ["dow30", "sp500", "nasdaq100", "fx"], index=_universe_index(default_universe), key="fl_universe")
     ok, sklearn_detail = sklearn_available()
 
-    history, history_error = _load_history_safe(load_history, universe, int(lookback), str(max_day))
-    if history.empty:
-        st.info("No leaderboard history is available for this universe/lookback yet. Run a leaderboard backfill first.")
-        if history_error is not None:
-            st.caption(f"History load detail: {type(history_error).__name__}: {history_error}")
+    started = time.monotonic()
+    checkpoint("forecast.catalog_start", started)
+    try:
+        source = source_for(universe, lookback, version)
+        catalog = forecast_catalog(source)
+    except Exception as exc:
+        st.info(f"Forecast history unavailable for this universe/lookback ({type(exc).__name__}).")
         return
-
-    metrics = available_history_metrics(history, universe)
+    checkpoint("forecast.catalog_ready", started, catalog)
+    metrics = available_history_metrics(catalog)
     with c2:
         metric = st.selectbox("Rank metric", metrics, key="fl_metric") if metrics else None
     with c3:
@@ -55,10 +59,10 @@ def render_forecast_lab(
             "The Logistic Regression baseline can still run."
         )
 
-    h_metric = metric_history(history, metric, universe)
+    h_metric = catalog[(catalog["metric"] == canonical_metric(metric)) & (catalog["rank_count"] > 0)]
     dates = pd.to_datetime(h_metric.get("as_of_date"), errors="coerce").dropna().drop_duplicates().sort_values()
     st.caption(
-        f"History artifact: {len(history):,} rows, {len(dates):,} {metric} snapshot dates, "
+        f"History artifact: {catalog['metric_count'].sum():,} rows, {len(dates):,} {metric} snapshot dates, "
         f"latest {dates.max().date().isoformat() if len(dates) else 'unknown'}."
     )
 
@@ -69,9 +73,7 @@ def render_forecast_lab(
     with st.spinner("Training model and scoring latest snapshot..."):
         try:
             result = _cached_run_forecast(
-                history,
-                snapshot_version(history),
-                universe,
+                source,
                 str(metric),
                 int(top_n),
                 int(horizon),
@@ -86,25 +88,29 @@ def render_forecast_lab(
     _render_drilldown(result.board, result.drilldown, metric, int(top_n))
 
 
-@st.cache_data(show_spinner=False, ttl=60 * 30)
+@st.cache_data(show_spinner=False, ttl=300, max_entries=2)
 def _cached_run_forecast(
-    history: pd.DataFrame,
-    version: str,
-    universe: str,
-    metric: str,
-    top_n: int,
-    horizon: int,
-    model_type: str,
+    source: Source, metric: str, top_n: int, horizon: int, model_type: str,
 ):
-    _ = version
-    return run_forecast(
+    started = time.monotonic()
+    checkpoint("forecast.training_miss", started)
+    # Keep every training date and the exact predictor set used by the model.
+    history = read_metrics(source, [canonical_metric(metric), *KEY_METRICS])
+    checkpoint("forecast.inputs", started, history)
+    result = run_forecast(
         history,
-        universe=universe,
+        universe=source.universe,
         metric=metric,
         top_n=top_n,
         horizon=horizon,
         model_type=model_type,
     )
+    # The UI never displays the wide training feature matrix.
+    result.drilldown = result.drilldown[
+        ["ticker", "as_of_date", "current_rank", "selected_metric_value", "target"]
+    ]
+    checkpoint("forecast.trained", started, result.board)
+    return result
 
 
 def _render_validation(validation: dict) -> None:
@@ -192,13 +198,6 @@ def _render_drilldown(board: pd.DataFrame, drilldown: pd.DataFrame, metric: str,
     )
     st.line_chart(chart_df.set_index("as_of_date")[["Rank", metric]])
     st.dataframe(chart_df.tail(20), use_container_width=True, hide_index=True)
-
-
-def _load_history_safe(load_history, universe: str, lookback: int, cache_key: str):
-    try:
-        return load_history(universe, lookback, cache_key), None
-    except Exception as exc:
-        return pd.DataFrame(), exc
 
 
 def _universe_index(universe: str) -> int:

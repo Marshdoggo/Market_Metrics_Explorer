@@ -30,12 +30,12 @@ def metric_history(history: pd.DataFrame, metric: str, universe: str | None = No
     if history is None or history.empty:
         return pd.DataFrame()
     metric = canonical_metric(metric)
-    h = history.copy()
-    if universe and "universe" in h.columns:
-        h = h[h["universe"].astype(str).str.lower() == str(universe).lower()]
-    if "metric" not in h.columns:
+    if "metric" not in history.columns:
         return pd.DataFrame()
-    h = h[h["metric"].astype(str) == metric].copy()
+    mask = history["metric"] == metric
+    if universe and "universe" in history.columns:
+        mask &= history["universe"].astype(str).str.lower() == universe.lower()
+    h = history.loc[mask].copy()
     if h.empty:
         return h
     h["as_of_date"] = h["as_of_date"].astype(str).str[:10]
@@ -101,17 +101,20 @@ def build_feature_frame(history: pd.DataFrame, *, universe: str, metric: str) ->
         base[streak_col] = base.groupby("ticker", group_keys=False)[top_col].apply(_current_streak)
         feature_cols.extend([days_col, streak_col])
 
-    value_history = history.copy()
+    value_history = history.loc[
+        history["metric"].isin(KEY_METRICS),
+        [c for c in ("universe", "as_of_date", "ticker", "metric", "metric_value") if c in history],
+    ].copy()
     if "universe" in value_history.columns:
         value_history = value_history[value_history["universe"].astype(str).str.lower() == str(universe).lower()]
     value_history["as_of_date"] = value_history["as_of_date"].astype(str).str[:10]
     value_history["ticker"] = value_history["ticker"].astype(str).str.upper()
     value_history["metric_value"] = pd.to_numeric(value_history["metric_value"], errors="coerce")
-    present_metrics = [m for m in KEY_METRICS if m in set(value_history["metric"].dropna().astype(str))]
+    present = set(value_history["metric"].unique())
+    present_metrics = [m for m in KEY_METRICS if m in present]
     if present_metrics:
         wide = (
-            value_history[value_history["metric"].isin(present_metrics)]
-            .pivot_table(index=["as_of_date", "ticker"], columns="metric", values="metric_value", aggfunc="last")
+            value_history.pivot_table(index=["as_of_date", "ticker"], columns="metric", values="metric_value", aggfunc="last")
             .reset_index()
         )
         wide.columns.name = None
@@ -139,24 +142,34 @@ def build_supervised_frame(
     horizon: int,
 ) -> tuple[pd.DataFrame, list[str]]:
     features, feature_cols = build_feature_frame(history, universe=universe, metric=metric)
+    return labeled_rows(features, top_n=top_n, horizon=horizon), feature_cols
+
+
+def labeled_rows(features: pd.DataFrame, *, top_n: int, horizon: int) -> pd.DataFrame:
     if features.empty:
-        return pd.DataFrame(), []
-    labels = build_top_n_target(metric_history(history, metric, universe), top_n=top_n, horizon=horizon)
+        return pd.DataFrame()
+    ranks = features[["as_of_date", "ticker", "current_rank"]].rename(columns={"current_rank": "rank"})
+    labels = build_top_n_target(ranks, top_n=top_n, horizon=horizon)
     if labels.empty:
-        return pd.DataFrame(), feature_cols
+        return pd.DataFrame()
     out = features.merge(labels, on=["as_of_date", "ticker"], how="inner")
-    return out.sort_values(["as_of_date", "ticker"]), feature_cols
+    return out.sort_values(["as_of_date", "ticker"])
 
 
 def latest_feature_rows(history: pd.DataFrame, *, universe: str, metric: str) -> tuple[pd.DataFrame, list[str], str | None]:
     features, feature_cols = build_feature_frame(history, universe=universe, metric=metric)
+    latest, date = latest_rows(features)
+    return latest, feature_cols, date
+
+
+def latest_rows(features: pd.DataFrame) -> tuple[pd.DataFrame, str | None]:
     if features.empty:
-        return pd.DataFrame(), feature_cols, None
+        return pd.DataFrame(), None
     dates = pd.to_datetime(features["as_of_date"], errors="coerce").dropna()
     if dates.empty:
-        return pd.DataFrame(), feature_cols, None
+        return pd.DataFrame(), None
     latest = dates.max().date().isoformat()
-    return features[features["as_of_date"] == latest].copy(), feature_cols, latest
+    return features[features["as_of_date"] == latest].copy(), latest
 
 
 def _current_streak(values: pd.Series) -> pd.Series:
