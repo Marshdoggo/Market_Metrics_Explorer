@@ -1,7 +1,9 @@
 
 import os
-
 import sys
+import time
+
+started = time.monotonic()
 sys.path.append(os.path.dirname(__file__))  # ensure src/ is on sys.path
 
 try:
@@ -17,7 +19,8 @@ import requests
 import hashlib
 import re
 from datetime import date
-from pathlib import Path
+from dashboard_diagnostics import checkpoint
+from dashboard_history import artifact as history_artifact, recent_history, source_for
 
 from fetch_data import get_sp500_constituents, get_meta
 from compute_metrics import compute_all_metrics
@@ -27,10 +30,8 @@ from leaderboards import (
     canonical_metric,
     current_leaderboard_with_change,
     leaderboard_table,
-    load_snapshots_from_url,
     movement_summary,
     rank_time_series,
-    snapshot_path as leaderboard_snapshot_path,
 )
 from metric_docs import METRIC_META, get_pair_guide
 from universes import get_universe
@@ -39,6 +40,7 @@ from local_pipeline import VALID_SOURCES, local_pipeline_ui_enabled, run_pipelin
 # --- AI helpers (chat + context) -----------------------------------------------
 from ai_context import (
     get_openai_client,
+    get_openai_api_key,
     rate_limit_ok,
     daily_cap_ok,
     build_view_context_text,
@@ -53,7 +55,6 @@ from macro_engine.visualization.electricity_dashboard import render_electricity_
 # ------------------------------------------------------------------------------
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
-DEFAULT_DATA_BASE_URL = "https://raw.githubusercontent.com/marshdoggo/mktme-data/main"
 UNIVERSE_OPTIONS = [
     "sp500",
     "nasdaq100",
@@ -84,8 +85,18 @@ def _is_fx_universe(universe: str) -> bool:
 
 # --- Manifest/Parquet loader (prefer external loader.py; fallback to inline) ----
 try:
-    from loader import get_prices_for_universe  # provided by src/loader.py
+    from loader import download_parquet, get_prices_for_universe as _get_prices
+
+    # Recheck the manifest on reruns, but reuse one immutable, versioned download.
+    @st.cache_resource(ttl=300, max_entries=1, show_spinner=False)
+    def _price_download(url: str) -> bytes:
+        return download_parquet(url)
+
+    def get_prices_for_universe(universe: str) -> pd.DataFrame:
+        return _get_prices(universe, download=_price_download)
+
 except Exception:
+    _price_download = None
     # Inline fallback so the app still runs if loader.py is missing
     import json
     import requests
@@ -121,7 +132,9 @@ except Exception:
             raise RuntimeError(f"Universe '{universe}' not present in manifest at {MANIFEST_URL}")
         url = m["universes"][universe]["parquet_url"]
         cache_key = str(m.get("generated_at") or "")
-        return _load_parquet_http(url, cache_key=cache_key)
+        prices = _load_parquet_http(url, cache_key=cache_key)
+        prices.attrs['manifest_version'] = cache_key
+        return prices
 # -------------------------------------------------------------------------------
 
 
@@ -153,16 +166,25 @@ def parse_tickers(text: str) -> list[str]:
     return list(dict.fromkeys(cleaned))
 
 
-@st.cache_data(ttl=5*60)
-def _load_leaderboard_history(universe: str, lookback: int, cache_key: str) -> pd.DataFrame:
-    local_data_repo = os.environ.get("MKTME_DATA_REPO", os.path.join(PROJECT_ROOT, "mktme-data"))
-    local_path = leaderboard_snapshot_path(Path(local_data_repo), universe, int(lookback))
-    if local_path.exists():
-        return pd.read_parquet(local_path)
+def _history_for_view(universe, lookback, version, metric, window, *, details):
+    checkpoint("history.start", started)
+    try:
+        source = source_for(universe, lookback, version)
+        frame = recent_history(source, metric, window, details)
+    except Exception as exc:
+        checkpoint("history.unavailable", started)
+        st.info(f"Leaderboard history unavailable for this universe/lookback ({type(exc).__name__}).")
+        return None
+    checkpoint("history.ready", started, frame)
+    return frame
 
-    base_url = os.environ.get("MKTME_LEADERBOARDS_BASE_URL", DEFAULT_DATA_BASE_URL).rstrip("/")
-    url = f"{base_url}/leaderboards/{universe}/lookback_{int(lookback)}.parquet"
-    return load_snapshots_from_url(url)
+
+def _clear_caches():
+    st.cache_data.clear()
+    history_artifact.clear()
+    if _price_download is not None:
+        _price_download.clear()
+
 
 st.set_page_config(page_title='S&P 500 Metric Explorer', layout='wide')
 
@@ -173,6 +195,7 @@ if "highlight_tickers" not in st.session_state:
 if st.session_state.get("pending_highlight_tickers"):
     st.session_state["highlight_tickers"] = st.session_state.pop("pending_highlight_tickers")
 
+checkpoint("initialized", started)
 health = build_dashboard_health()
 health_state = health.get("state")
 health_title = health.get("title", "Pipeline health status unavailable.")
@@ -234,7 +257,7 @@ if app_section == "Macro":
 with st.sidebar:
     st.header('Settings')
     if st.button("🔄 Refresh cached data", help="Clears Streamlit cached downloads (manifest, parquet, reports). Useful when a new publisher run landed but the app is still showing older data."):
-        st.cache_data.clear()
+        _clear_caches()
         st.toast("Cache cleared — rerunning…")
         st.rerun()
     universe = st.selectbox(
@@ -293,7 +316,7 @@ with st.sidebar:
                             st.code(" ".join(result.command), language="bash")
                             if result.stdout.strip():
                                 st.text_area("Pipeline output", result.stdout[-6000:], height=220)
-                            st.cache_data.clear()
+                            _clear_caches()
                             st.rerun()
                         else:
                             st.error(f"Pipeline failed with exit code {result.returncode}.")
@@ -328,7 +351,10 @@ with st.spinner('Loading cached prices…'):
 # Subset to the universe symbols from the side bar to keep columns aligned
 symbols = tickers_df['Ticker'].astype(str).tolist()
 keep = [c for c in prices_full.columns if c in symbols]
-prices = prices_full[keep].copy()
+history_version = prices_full.attrs.get("manifest_version", "")
+prices = prices_full if keep == list(prices_full.columns) else prices_full[keep]
+del prices_full
+checkpoint("prices.ready", started, prices)
 
 if prices is None or getattr(prices, 'empty', True):
     st.error("No cached price data available for this universe. "
@@ -424,9 +450,21 @@ else:
     )
 
 # Helper to compute a metrics frame for a given as-of timestamp
+@st.cache_data(max_entries=4, ttl=300, show_spinner=False)
+def _cached_metrics(_prices, url, version, universe, symbols, asof, lookback):
+    # Explicit artifact identity and ordered symbols replace Streamlit's
+    # sampled DataFrame hash. Only the small result is serialized.
+    checkpoint("metrics.cache_miss", started, _prices)
+    return compute_all_metrics(_prices, lookback=lookback)
+
+
 def build_metrics_df(prices_full: pd.DataFrame, asof_ts_local: pd.Timestamp) -> pd.DataFrame:
     p = prices_full.loc[:asof_ts_local]
-    df = compute_all_metrics(p, lookback=lookback)
+    url = prices_full.attrs.get("price_url")
+    if url and history_version:
+        df = _cached_metrics(p, url, history_version, universe, tuple(p.columns), asof_ts_local, lookback)
+    else:
+        df = compute_all_metrics(p, lookback=lookback)
     df = df.join(tickers_df.set_index('Ticker')[['Name','Sector','SubIndustry']], how='left')
     df = df.reset_index().rename(columns={'index': 'Ticker'})
     df['Ticker_upper'] = df['Ticker'].astype(str).str.upper()
@@ -440,7 +478,10 @@ highlight = parse_tickers(query)
 # is available in the manual dropdowns.
 metrics_df_A = build_metrics_df(prices, asof_ts)
 metrics_df = metrics_df_A  # keep old name for downstream references when not comparing
-metrics_df_B = build_metrics_df(prices, asof2_ts) if compare and asof2_ts is not None else None
+metrics_df_B = None
+if compare and asof2_ts is not None:
+    metrics_df_B = metrics_df_A if asof2_ts == asof_ts else build_metrics_df(prices, asof2_ts)
+checkpoint("metrics.ready", started, metrics_df_A)
 
 def _numeric_metric_options(df: pd.DataFrame) -> list[str]:
     skip = {"Ticker_upper", "IsHighlighted"}
@@ -806,7 +847,11 @@ def render_view(title_label: str, metrics_df_local: pd.DataFrame, axis_ranges=No
                 ax.set_yscale('log')
             elif log_y and not can_log_y:
                 st.caption(f'Log scale unavailable for Y because {y_metric} includes zero or negative values in this view.')
-            st.pyplot(fig)
+            import matplotlib.pyplot as plt
+            try:
+                st.pyplot(fig)
+            finally:
+                plt.close(fig)
         except Exception as exc:
             st.caption(f"Static chart unavailable ({type(exc).__name__}); using the interactive Plotly chart instead.")
             import plotly.express as px
@@ -909,6 +954,8 @@ if compare and metrics_df_B is not None:
 else:
     render_view(f"{y_metric} vs {x_metric}", metrics_df_A, axis_ranges=axis_ranges_A)
 
+checkpoint("scatter.ready", started)
+
 # --- Metric leaderboards --------------------------------------------------------
 st.markdown('---')
 st.subheader('Metric Leaderboards')
@@ -917,9 +964,12 @@ available_metrics = available_leaderboard_metrics(metrics_df_A)
 if not available_metrics:
     st.info("No supported numeric leaderboard metrics are available for this view.")
 else:
-    lb_tab, move_tab, rank_tab, forecast_tab = st.tabs(["Leaderboards", "Movement", "Rank Over Time", "Forecast Lab"])
-
-    with lb_tab:
+    # Streamlit 1.36 runs all tab bodies. Only execute the requested view.
+    view = st.radio(
+        "Leaderboard view", ["Leaderboards", "Movement", "Rank Over Time", "Forecast Lab"],
+        horizontal=True, label_visibility="collapsed", key="leaderboard_view",
+    )
+    if view == "Leaderboards":
         c1, c2, c3 = st.columns([2, 1, 1])
         with c1:
             lb_options = available_metrics + [
@@ -966,29 +1016,16 @@ else:
         else:
             st.dataframe(lb_df, use_container_width=True, hide_index=True)
 
-    history = pd.DataFrame()
-    history_error = None
-    try:
-        history = _load_leaderboard_history(universe, int(lookback), cache_key=str(max_day))
-    except Exception as exc:
-        history_error = exc
-
-    with move_tab:
-        if history.empty:
-            st.info(
-                "No leaderboard history is published for this universe/lookback yet. "
-                "Run the backfill once, then daily appends will keep this section moving."
-            )
-            if history_error is not None:
-                st.caption(f"History load detail: {type(history_error).__name__}: {history_error}")
-        else:
-            c1, c2, c3 = st.columns([2, 1, 1])
-            with c1:
-                mv_metric = st.selectbox("Movement metric", available_metrics, key="movement_metric")
-            with c2:
-                mv_top_n = st.selectbox("Top N", [5, 10, 20], index=1, key="movement_top_n")
-            with c3:
-                mv_window = st.selectbox("History window", [20, 60, 120, 252], index=0, key="movement_window")
+    elif view == "Movement":
+        c1, c2, c3 = st.columns([2, 1, 1])
+        with c1:
+            mv_metric = st.selectbox("Movement metric", available_metrics, key="movement_metric")
+        with c2:
+            mv_top_n = st.selectbox("Top N", [5, 10, 20], index=1, key="movement_top_n")
+        with c3:
+            mv_window = st.selectbox("History window", [20, 60, 120, 252], index=0, key="movement_window")
+        history = _history_for_view(universe, lookback, history_version, mv_metric, mv_window, details=True)
+        if history is not None:
             summary = movement_summary(history, mv_metric, top_n=int(mv_top_n), window=int(mv_window))
             if not summary.get("available"):
                 st.info(f"No movement history is available for {mv_metric}.")
@@ -1112,15 +1149,16 @@ else:
                     else:
                         st.caption("Needs at least two snapshots.")
 
-    with rank_tab:
-        if history.empty:
-            st.info("No leaderboard history exists yet for rank-over-time charts.")
-        else:
-            c1, c2 = st.columns([2, 1])
-            with c1:
-                rt_metric = st.selectbox("Rank metric", available_metrics, key="rank_metric")
-            with c2:
-                rt_window = st.selectbox("Rank window", [20, 60, 120, 252], index=0, key="rank_window")
+    elif view == "Rank Over Time":
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            rt_metric = st.selectbox("Rank metric", available_metrics, key="rank_metric")
+        with c2:
+            rt_window = st.selectbox("Rank window", [20, 60, 120, 252], index=0, key="rank_window")
+        history = _history_for_view(universe, lookback, history_version, rt_metric, rt_window, details=False)
+        if history is not None and history.empty:
+            st.info("No leaderboard history exists yet for this rank metric.")
+        elif history is not None:
             default_tickers = (
                 current_leaderboard_with_change(history, rt_metric, 5)
                 .get("ticker", pd.Series(dtype=str))
@@ -1173,12 +1211,11 @@ else:
                 fig.update_xaxes(title="As-of date")
                 st.plotly_chart(fig, use_container_width=True)
 
-    with forecast_tab:
+    elif view == "Forecast Lab":
         render_forecast_lab(
             default_universe=universe,
             lookback=int(lookback),
-            max_day=max_day,
-            load_history=_load_leaderboard_history,
+            version=history_version,
         )
 
 # --- Technical signals ----------------------------------------------------------
@@ -1432,13 +1469,8 @@ if highlight:
     else:
         # Slice the price history up to the A-view as-of and last `lookback` days
         try:
-            pA = prices.loc[:asof_ts].copy()
-            # keep only highlighted columns
-            cols = [t for t in tickers_hi if t in pA.columns]
-            pA = pA[cols]
-            # restrict to most recent `lookback` rows
-            if lookback is not None and lookback > 0 and len(pA) > lookback:
-                pA = pA.tail(lookback)
+            cols = [t for t in tickers_hi if t in prices.columns]
+            pA = prices.loc[:asof_ts].tail(lookback)[cols]
 
             # Compute daily returns and correlation matrix
             rets = pA.pct_change().dropna(how='all')
@@ -1465,11 +1497,14 @@ if highlight:
                     Z = linkage(dist_condensed, method='average')
 
                     fig, ax = plt.subplots(figsize=(8, 4))
-                    dendrogram(Z, labels=corr.columns.tolist(), leaf_rotation=90, ax=ax)
-                    ax.set_ylabel('Distance (1 - correlation)')
-                    ax.set_xlabel('Ticker')
-                    fig.tight_layout()
-                    st.pyplot(fig)
+                    try:
+                        dendrogram(Z, labels=corr.columns.tolist(), leaf_rotation=90, ax=ax)
+                        ax.set_ylabel('Distance (1 - correlation)')
+                        ax.set_xlabel('Ticker')
+                        fig.tight_layout()
+                        st.pyplot(fig)
+                    finally:
+                        plt.close(fig)
         except Exception as e:
             st.caption(f'Could not compute dendrogram: {e}')
 else:
@@ -1824,9 +1859,7 @@ else:
 st.markdown('---')
 st.subheader('💬 Ask the AI about this view')
 
-client = get_openai_client(st)
-
-if client is None:
+if not get_openai_api_key(st):
     st.info(
         "Chat is disabled until you add an OpenAI API key. "
         "For local runs, Streamlit looks in `~/.streamlit/secrets.toml` or in `src/.streamlit/secrets.toml`."
@@ -1842,6 +1875,14 @@ else:
     user_q = st.chat_input("Ask a question about the scatter plot, dendrogram, or metrics…")
 
     if user_q:
+        try:
+            client = get_openai_client(st)
+        except Exception:
+            client = None
+        if client is None:
+            del prices
+            st.warning("Chat could not initialize. The financial dashboard is still available.")
+            st.stop()
         ok, msg = rate_limit_ok(st.session_state)
         if not ok:
             with st.chat_message("assistant"):
@@ -1882,3 +1923,6 @@ else:
                     st.markdown(answer)
                 st.session_state["mktme_chat"].append({"role": "assistant", "content": answer})
 # -------------------------------------------------------------------------------
+# Streamlit can retain script globals until the next run is garbage collected.
+del prices
+checkpoint("complete", started)

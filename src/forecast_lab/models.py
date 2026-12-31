@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .evaluation import classification_summary, time_train_test_split
-from .features import build_supervised_frame, latest_feature_rows
+from .features import build_feature_frame, labeled_rows, latest_rows
 
 
 MODEL_OPTIONS = ["Logistic Regression baseline", "Random Forest", "Simple Neural Net"]
@@ -41,13 +41,10 @@ def run_forecast(
     if model_type != "Logistic Regression baseline" and not ok:
         raise RuntimeError(f"{model_type} requires scikit-learn. Install requirements first. Detail: {detail}")
 
-    supervised, feature_cols = build_supervised_frame(
-        history,
-        universe=universe,
-        metric=metric,
-        top_n=top_n,
-        horizon=horizon,
-    )
+    features, feature_cols = build_feature_frame(history, universe=universe, metric=metric)
+    latest, latest_date = latest_rows(features)
+    supervised = labeled_rows(features, top_n=top_n, horizon=horizon)
+    del features
     if supervised.empty:
         raise ValueError("No supervised rows could be built for this selection.")
 
@@ -93,7 +90,6 @@ def run_forecast(
         }
     )
 
-    latest, _, latest_date = latest_feature_rows(history, universe=universe, metric=metric)
     if latest.empty:
         raise ValueError("Could not build latest feature rows for scoring.")
     latest_x = latest[feature_cols].apply(pd.to_numeric, errors="coerce")
